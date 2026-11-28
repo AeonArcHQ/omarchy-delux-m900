@@ -67,11 +67,15 @@ Optionally delete the saved profile:
 
 ## How it works
 
-- `m900-hid`: Python helper. It finds the receiver's `hidraw` through sysfs
+- `m900-hid`: Python helper. It finds every receiver `hidraw` through sysfs
   and listens to input report 3: power every ~2 s, DPI stage and polling.
-  `apply` sends feature reports, waits for the ACK of each one and only
-  then saves the profile. It does not know the protocol; it only carries
-  bytes.
+  Another mouse can share the receiver's USB id, so the helper accepts only
+  reports tagged as the M900 (model `0x3d`, or model `0x00`, which some
+  events carry). Before sending anything, `apply` listens read-only on every
+  candidate and writes only to the one where an M900 report arrives; another
+  model means nothing is sent. `apply` waits for the ACK of each feature report
+  and only then saves the profile. It does not know the protocol; it only
+  carries bytes.
 - `Model.js`: builds reports 0x04 (DPI and sensor), 0x05 (light and
   timing), 0x06 (polling) and 0x08 (buttons), and decides what the bar and
   the panel show.

@@ -26,8 +26,9 @@ builds every report; this helper only moves bytes.
 
 Error codes: missing (no receiver), access-denied (no permission on the
 hidraw node), asleep (receiver present, mouse silent for SILENCE_SECONDS),
-timeout (no ACK), rejected (ACK with a non-zero status), invalid (bad
-arguments).
+timeout (no M900 report during the receiver check, or no ACK), other-mouse
+(the receiver answered with another model), rejected (ACK with a non-zero
+status), invalid (bad arguments).
 """
 
 from __future__ import annotations
@@ -47,6 +48,8 @@ HID_ID = "0003:00001D57:0000FA60"
 # Collection (Application), Report ID 3.
 VENDOR_COLLECTION = bytes.fromhex("050a0900a1018503")
 REPORT_ID = 0x03
+MODEL_M900 = 0x3D
+MODEL_UNSET = 0x00
 EVENT_DPI = 0x10
 EVENT_POLLING = 0x20
 EVENT_POWER = 0x40
@@ -58,9 +61,11 @@ POWER_STATES = {2: "full", 3: "charging"}
 # DELUX.exe marks the mouse disconnected after 6 s without a report.
 SILENCE_SECONDS = 6.0
 RETRY_SECONDS = 3.0
+CONFIRM_SECONDS = 5.0
 
 
-def find_device(root: Path = Path("/sys/class/hidraw")) -> Optional[str]:
+def find_devices(root: Path = Path("/sys/class/hidraw")) -> list:
+    devices = []
     for node in sorted(root.glob("hidraw*")):
         try:
             uevent = (node / "device" / "uevent").read_text()
@@ -68,8 +73,82 @@ def find_device(root: Path = Path("/sys/class/hidraw")) -> Optional[str]:
         except OSError:
             continue
         if f"HID_ID={HID_ID}" in uevent and VENDOR_COLLECTION in descriptor:
-            return "/dev/" + node.name
-    return None
+            devices.append("/dev/" + node.name)
+    return devices
+
+
+def report_model(report: bytes) -> Optional[int]:
+    """Model byte of an input report 3, or None for anything else."""
+    if len(report) < 2 or report[0] != REPORT_ID:
+        return None
+    return report[1]
+
+
+def is_m900_report(report: bytes) -> bool:
+    """True for an input report 3 from the M900 or with the model unset."""
+    return report_model(report) in (MODEL_M900, MODEL_UNSET)
+
+
+def _read_report(fd: int) -> Optional[bytes]:
+    """Next report on a node, b"" when none is pending, None when the node is gone."""
+    try:
+        report = os.read(fd, 64)
+    except BlockingIOError:
+        return b""
+    except OSError as error:
+        if error.errno not in (errno.ENODEV, errno.EIO, errno.ENOENT):
+            raise
+        return None
+    return report or None
+
+
+def confirm_m900(candidates: list, budget: float = CONFIRM_SECONDS,
+                 open_node=None, select_ready=None, clock=None) -> tuple:
+    """(node, error) after listening for an M900 report; never writes to a node.
+
+    All candidates are opened read-only and watched together. A report 3 with
+    model 0x3d confirms its node. When the only candidate reports another
+    model the receiver is known to belong to another mouse, so the check ends
+    early with `other-mouse`. With several candidates an asleep M900 may still
+    wake before the budget ends, so the wait continues; at the end the result
+    is `other-mouse` only when every candidate reported another model, and
+    `timeout` when any candidate stayed silent.
+    """
+    select_ready = select_ready or select.select
+    clock = clock or time.monotonic
+    fds = {}
+    try:
+        fds = _open_inputs(candidates, open_node)
+        if not fds:
+            return None, "missing"
+        deadline = clock() + budget
+        other_paths = set()
+        saw_inconclusive = False
+        while True:
+            left = deadline - clock()
+            if left <= 0:
+                every_other = other_paths == set(candidates) and not saw_inconclusive
+                return None, "other-mouse" if every_other else "timeout"
+            ready = select_ready(list(fds), [], [], left)[0]
+            for fd in ready:
+                report = _read_report(fd)
+                if report is None:
+                    _close_quietly(fd)
+                    del fds[fd]
+                    if not fds:
+                        return None, "missing"
+                    continue
+                model = report_model(report)
+                if model == MODEL_M900:
+                    return fds[fd], None
+                if model == MODEL_UNSET:
+                    saw_inconclusive = True
+                elif model is not None:
+                    other_paths.add(fds[fd])
+                    if len(candidates) == 1:
+                        return None, "other-mouse"
+    finally:
+        _close_all(fds)
 
 
 def hidiocsfeature(length: int) -> int:
@@ -79,7 +158,7 @@ def hidiocsfeature(length: int) -> int:
 
 def decode(report: bytes) -> Optional[dict]:
     """Event from one input report, or None for reports the widget ignores."""
-    if len(report) < 5 or report[0] != REPORT_ID:
+    if len(report) < 5 or not is_m900_report(report):
         return None
     event, b3, b4 = report[2], report[3], report[4]
     if event == EVENT_POWER:
@@ -98,7 +177,7 @@ def decode(report: bytes) -> Optional[dict]:
 
 def ack_for(report: bytes) -> Optional[tuple]:
     """(report id, status) when the input report is a command ACK."""
-    if len(report) < 5 or report[0] != REPORT_ID or report[2] != EVENT_ACK:
+    if len(report) < 5 or not is_m900_report(report) or report[2] != EVENT_ACK:
         return None
     return report[4], report[3]
 
@@ -151,9 +230,17 @@ def apply(args: list) -> dict:
         return {"ok": False, "error": "invalid"}
     if not isinstance(profile, dict) or not packets:
         return {"ok": False, "error": "invalid"}
-    device = find_device()
-    if device is None:
+    receivers = find_devices()
+    if not receivers:
         return {"ok": False, "error": "missing"}
+    try:
+        device, error = confirm_m900(receivers)
+    except PermissionError:
+        return {"ok": False, "error": "access-denied"}
+    except OSError:
+        return {"ok": False, "error": "missing"}
+    if error is not None:
+        return {"ok": False, "error": error}
     try:
         error = send_packets(device, packets)
     except PermissionError:
@@ -173,49 +260,86 @@ def emit(message: dict, last: list) -> None:
     print(json.dumps(message), flush=True)
 
 
-def watch_device(device: str, last: list) -> None:
-    """Reads until the node goes away; returns so the caller searches again."""
-    fd = os.open(device, os.O_RDONLY | os.O_NONBLOCK)
+def _close_quietly(fd: int) -> None:
     try:
-        heard = time.monotonic()
-        while True:
-            ready, _, _ = select.select([fd], [], [], 1.0)
-            if not ready:
-                if time.monotonic() - heard >= SILENCE_SECONDS:
-                    emit({"ok": False, "error": "asleep"}, last)
-                continue
-            try:
-                report = os.read(fd, 64)
-            except BlockingIOError:
-                continue
-            if not report:
-                return
-            heard = time.monotonic()
-            message = decode(report)
-            if message is not None:
-                emit({"ok": True, "device": device, **message}, last)
-    except OSError as error:
-        if error.errno not in (errno.ENODEV, errno.EIO, errno.ENOENT):
-            raise
-    finally:
         os.close(fd)
+    except OSError:
+        pass
+
+
+def _close_all(fds: dict) -> None:
+    for fd in fds:
+        _close_quietly(fd)
+    fds.clear()
+
+
+def _open_inputs(devices: list, open_node=None) -> dict:
+    """Opens every node read-only and non-blocking; closes them all on failure."""
+    open_node = open_node or os.open
+    fds = {}
+    try:
+        for path in devices:
+            fds[open_node(path, os.O_RDONLY | os.O_NONBLOCK)] = path
+    except Exception:
+        _close_all(fds)
+        raise
+    return fds
 
 
 def watch() -> int:
     last: list = []
-    while True:
-        device = find_device()
-        if device is None:
-            emit({"ok": False, "error": "missing"}, last)
-        else:
-            try:
-                watch_device(device, last)
+    fds: dict = {}
+    paths_key = None
+    heard = time.monotonic()
+    try:
+        while True:
+            receivers = find_devices()
+            key = tuple(receivers)
+            if key != paths_key:
+                _close_all(fds)
+                paths_key = None
+                if not receivers:
+                    emit({"ok": False, "error": "missing"}, last)
+                    time.sleep(RETRY_SECONDS)
+                    continue
+                try:
+                    fds = _open_inputs(receivers)
+                except PermissionError:
+                    emit({"ok": False, "error": "access-denied"}, last)
+                    time.sleep(RETRY_SECONDS)
+                    continue
+                except FileNotFoundError:
+                    emit({"ok": False, "error": "missing"}, last)
+                    time.sleep(RETRY_SECONDS)
+                    continue
+                paths_key = key
+                heard = time.monotonic()
+
+            if not fds:
+                time.sleep(RETRY_SECONDS)
                 continue
-            except PermissionError:
-                emit({"ok": False, "error": "access-denied"}, last)
-            except FileNotFoundError:
-                emit({"ok": False, "error": "missing"}, last)
-        time.sleep(RETRY_SECONDS)
+            try:
+                ready, _, _ = select.select(list(fds), [], [], 1.0)
+            except OSError:
+                paths_key = None
+                continue
+            now = time.monotonic()
+            if not ready:
+                if now - heard >= SILENCE_SECONDS:
+                    emit({"ok": False, "error": "asleep"}, last)
+                continue
+            for fd in ready:
+                report = _read_report(fd)
+                if report is None:
+                    paths_key = None
+                    break
+                if is_m900_report(report):
+                    heard = now
+                message = decode(report)
+                if message is not None:
+                    emit({"ok": True, "device": fds[fd], **message}, last)
+    finally:
+        _close_all(fds)
 
 
 def main(argv: list) -> int:
