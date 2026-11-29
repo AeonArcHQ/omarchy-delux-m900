@@ -316,6 +316,7 @@ function colorHex(c) {
 // What the panel says when `m900-hid apply` fails.
 var APPLY_ERRORS = {
   timeout: "The mouse did not answer. It may be asleep: move it and try again.",
+  "other-mouse": "Another mouse's receiver is plugged in. Plug in the M900 receiver.",
   rejected: "The mouse rejected the settings.",
   missing: "Receiver disconnected.",
   "access-denied": "No permission on the receiver. Install the udev rule from the README.",

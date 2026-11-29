@@ -135,6 +135,8 @@ TestCase {
   function test_apply_errors_tell_what_to_do() {
     compare(Model.applyError('{"ok": true}'), "")
     verify(Model.applyError('{"ok": false, "error": "timeout"}').indexOf("move it") >= 0)
+    compare(Model.applyError('{"ok": false, "error": "other-mouse"}'),
+      "Another mouse's receiver is plugged in. Plug in the M900 receiver.")
     verify(Model.applyError("").length > 0)
     verify(Model.applyError('{"ok": false, "error": "weird"}').length > 0)
   }
