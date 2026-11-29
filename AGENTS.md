@@ -15,3 +15,7 @@ Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/ag
 ### Bar entry and panel
 
 The bar glyph is the mouse (`GLYPH_MOUSE` in `Model.js`), an owner decision. For clicks, label and settings, read `/usr/share/omarchy/shell/plugins/bar/README.md` ("Icon geometry") and the shell's battery widget, `/usr/share/omarchy/shell/plugins/panels/power/Panel.qml`. The ATTACK SHARK X3 plugin (`~/.config/omarchy/plugins/com.aeonarc.attack-shark-x3/`) copies this panel; a layout change here is a candidate for it too.
+
+### Live test
+
+Before trying a change on the running bar or the real mouse, read `docs/agents/live-test.md`.
