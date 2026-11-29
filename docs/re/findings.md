@@ -55,6 +55,7 @@ Command: `od -An -tx1 -v /sys/class/hidraw/hidraw2/device/report_descriptor`
   `10→0 20→1 21→2 30→3 31→4 32→5 33→6 34→7 35→8 36→9 37→10 38→11 39→12 3a→13 3d→14 3f→15 29→16 2a→17 2b→18 2c→19 50→20 2e→21 2d→22 56→23`.
 - **Observed (code)**: index 14 stores the hidapi handle in field `[0x477e2]` of the object at `+0x8c4190`. That is the object built by `sub_458200` (`MS_15`), the same field the 2.4G branch of `sub_45e200` uses (`ev_ebe506d4…`, `ev_2820d7c0…`).
 - **Observed (hardware)**: the receiver sends `03 3d 40 03 46` every ~2 s on `/dev/hidraw2`.
+- **Observed (hardware, 2026-11-28)**: the ATTACK SHARK X3 receiver enumerates with the same id, `1d57:fa60` ("LXDDZ 2.4G Wireless Device"), and the same vendor collection on interface 2; its reports carry model `0x10`. The USB id does not tell the two apart; the model byte does. With both plugged in, each receiver has its own `hidraw` node, so `m900-hid` confirms a `0x3d` report on a node before writing to it (#7).
 - **Conclusion**: the mouse is **`MS_15` = "M900PRO"**, wired `1d57:fa24`, 2.4G receiver `1d57:fa60` and Bluetooth `VID&02045E PID&0033D`.
 
 ## Input report 3 (UsagePage 0x0A): state events (resolved for battery)
