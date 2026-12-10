@@ -104,21 +104,24 @@ def _read_report(fd: int) -> Optional[bytes]:
 
 def confirm_m900(candidates: list, budget: float = CONFIRM_SECONDS,
                  open_node=None, select_ready=None, clock=None) -> tuple:
-    """(node, error) after listening for an M900 report; never writes to a node.
+    """(fd, error) for the still-open node that reported an M900; never writes.
 
-    All candidates are opened read-only and watched together. A report 3 with
-    model 0x3d confirms its node. When the only candidate reports another
-    model the receiver is known to belong to another mouse, so the check ends
-    early with `other-mouse`. With several candidates an asleep M900 may still
-    wake before the budget ends, so the wait continues; at the end the result
-    is `other-mouse` only when every candidate reported another model, and
+    All candidates are opened read-write and watched together, because the
+    feature reports are written through this same descriptor later. A report 3
+    with model 0x3d confirms its node; that descriptor is not closed and the
+    caller owns it. When the only candidate reports another model the receiver
+    is known to belong to another mouse, so the check ends early with
+    `other-mouse`. With several candidates an asleep M900 may still wake
+    before the budget ends, so the wait continues; at the end the result is
+    `other-mouse` only when every candidate reported another model, and
     `timeout` when any candidate stayed silent.
     """
     select_ready = select_ready or select.select
     clock = clock or time.monotonic
     fds = {}
     try:
-        fds = _open_inputs(candidates, open_node)
+        fds = _open_inputs(candidates, open_node,
+                           os.O_RDWR | os.O_NONBLOCK)
         if not fds:
             return None, "missing"
         deadline = clock() + budget
@@ -140,7 +143,8 @@ def confirm_m900(candidates: list, budget: float = CONFIRM_SECONDS,
                     continue
                 model = report_model(report)
                 if model == MODEL_M900:
-                    return fds[fd], None
+                    fds.pop(fd)
+                    return fd, None
                 if model == MODEL_UNSET:
                     saw_inconclusive = True
                 elif model is not None:
@@ -189,29 +193,39 @@ def parse_packet(text: str) -> bytes:
     return packet
 
 
-def send_packets(device: str, packets: list) -> Optional[str]:
-    """Sends each packet and waits for its ACK; returns an error code or None."""
-    fd = os.open(device, os.O_RDWR | os.O_NONBLOCK)
-    try:
-        for packet in packets:
-            while select.select([fd], [], [], 0)[0]:  # drop stale reports
-                os.read(fd, 64)
-            fcntl.ioctl(fd, hidiocsfeature(len(packet)), bytearray(packet))
-            deadline = time.monotonic() + ACK_SECONDS
-            while True:
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    return "timeout"
-                if not select.select([fd], [], [], left)[0]:
-                    continue
-                ack = ack_for(os.read(fd, 64))
-                if ack is None or ack[0] != packet[0]:
-                    continue
-                if ack[1] != 0:
-                    return "rejected"
+def send_packets(fd: int, packets: list) -> Optional[str]:
+    """Sends each packet over an already open descriptor and waits for its ACK.
+
+    The descriptor is the one on which the M900 was confirmed: this function
+    never opens or closes a path. A descriptor failure ends the loop before
+    any further packet is written; the caller maps it to an error code.
+    """
+    for packet in packets:
+        while select.select([fd], [], [], 0)[0]:  # drop stale reports
+            report = _read_report(fd)
+            if report is None:
+                return "missing"
+            if not report:  # EAGAIN despite select: stop draining, no spin
                 break
-    finally:
-        os.close(fd)
+        fcntl.ioctl(fd, hidiocsfeature(len(packet)), bytearray(packet))
+        deadline = time.monotonic() + ACK_SECONDS
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return "timeout"
+            if not select.select([fd], [], [], left)[0]:
+                continue
+            report = _read_report(fd)
+            if report is None:
+                return "missing"
+            if not report:
+                continue
+            ack = ack_for(report)
+            if ack is None or ack[0] != packet[0]:
+                continue
+            if ack[1] != 0:
+                return "rejected"
+            break
     return None
 
 
@@ -234,7 +248,7 @@ def apply(args: list) -> dict:
     if not receivers:
         return {"ok": False, "error": "missing"}
     try:
-        device, error = confirm_m900(receivers)
+        fd, error = confirm_m900(receivers)
     except PermissionError:
         return {"ok": False, "error": "access-denied"}
     except OSError:
@@ -242,11 +256,13 @@ def apply(args: list) -> dict:
     if error is not None:
         return {"ok": False, "error": error}
     try:
-        error = send_packets(device, packets)
+        error = send_packets(fd, packets)
     except PermissionError:
         return {"ok": False, "error": "access-denied"}
     except OSError:
         return {"ok": False, "error": "missing"}
+    finally:
+        _close_quietly(fd)
     if error is not None:
         return {"ok": False, "error": error}
     save_profile(profile)
@@ -273,46 +289,64 @@ def _close_all(fds: dict) -> None:
     fds.clear()
 
 
-def _open_inputs(devices: list, open_node=None) -> dict:
-    """Opens every node read-only and non-blocking; closes them all on failure."""
+def _open_inputs(devices: list, open_node=None,
+                 flags: int = os.O_RDONLY | os.O_NONBLOCK) -> dict:
+    """Opens every node with flags (read-only by default); closes all on failure."""
     open_node = open_node or os.open
     fds = {}
     try:
         for path in devices:
-            fds[open_node(path, os.O_RDONLY | os.O_NONBLOCK)] = path
+            fds[open_node(path, flags)] = path
     except Exception:
         _close_all(fds)
         raise
     return fds
 
 
+def _sync_inputs(fds: dict, devices: list, open_node=None) -> bool:
+    """Keeps each descriptor bound to its path; opens new paths, closes gone ones.
+
+    An unchanged path keeps the descriptor already confirmed for it instead of
+    being closed and opened again.
+    """
+    wanted = set(devices)
+    changed = False
+    for fd, path in list(fds.items()):
+        if path not in wanted:
+            _close_quietly(fd)
+            del fds[fd]
+            changed = True
+    bound = set(fds.values())
+    missing = [path for path in devices if path not in bound]
+    if missing:
+        fds.update(_open_inputs(missing, open_node))
+        changed = True
+    return changed
+
+
 def watch() -> int:
     last: list = []
     fds: dict = {}
-    paths_key = None
     heard = time.monotonic()
     try:
         while True:
             receivers = find_devices()
-            key = tuple(receivers)
-            if key != paths_key:
+            if not receivers:
                 _close_all(fds)
-                paths_key = None
-                if not receivers:
-                    emit({"ok": False, "error": "missing"}, last)
-                    time.sleep(RETRY_SECONDS)
-                    continue
-                try:
-                    fds = _open_inputs(receivers)
-                except PermissionError:
-                    emit({"ok": False, "error": "access-denied"}, last)
-                    time.sleep(RETRY_SECONDS)
-                    continue
-                except FileNotFoundError:
-                    emit({"ok": False, "error": "missing"}, last)
-                    time.sleep(RETRY_SECONDS)
-                    continue
-                paths_key = key
+                emit({"ok": False, "error": "missing"}, last)
+                time.sleep(RETRY_SECONDS)
+                continue
+            try:
+                changed = _sync_inputs(fds, receivers)
+            except PermissionError:
+                emit({"ok": False, "error": "access-denied"}, last)
+                time.sleep(RETRY_SECONDS)
+                continue
+            except FileNotFoundError:
+                emit({"ok": False, "error": "missing"}, last)
+                time.sleep(RETRY_SECONDS)
+                continue
+            if changed:
                 heard = time.monotonic()
 
             if not fds:
@@ -321,7 +355,7 @@ def watch() -> int:
             try:
                 ready, _, _ = select.select(list(fds), [], [], 1.0)
             except OSError:
-                paths_key = None
+                _close_all(fds)
                 continue
             now = time.monotonic()
             if not ready:
@@ -331,8 +365,9 @@ def watch() -> int:
             for fd in ready:
                 report = _read_report(fd)
                 if report is None:
-                    paths_key = None
-                    break
+                    _close_quietly(fd)
+                    del fds[fd]
+                    continue
                 if is_m900_report(report):
                     heard = now
                 message = decode(report)
