@@ -1,3 +1,4 @@
+import errno
 import importlib.machinery
 import importlib.util
 import tempfile
@@ -122,9 +123,39 @@ class CommandTest(unittest.TestCase):
     def test_ioctl_number_matches_the_one_used_on_hardware(self):
         self.assertEqual(m900_hid.hidiocsfeature(9), 0xC0094806)
 
+    def test_packets_are_sent_on_the_given_descriptor_without_reopening(self):
+        selects = iter([([], [], []), ([7], [], [])])
+        packet = bytes.fromhex("06090144bb00000000")
+        with mock.patch.object(m900_hid.os, "open") as open_path, \
+             mock.patch.object(m900_hid.os, "close") as close, \
+             mock.patch.object(m900_hid.os, "read", return_value=bytes.fromhex("033d500006")), \
+             mock.patch.object(m900_hid.select, "select", side_effect=lambda *args: next(selects)), \
+             mock.patch.object(m900_hid.fcntl, "ioctl") as ioctl:
+            error = m900_hid.send_packets(7, [packet])
+
+        self.assertIsNone(error)
+        ioctl.assert_called_once_with(7, m900_hid.hidiocsfeature(9), bytearray(packet))
+        open_path.assert_not_called()
+        close.assert_not_called()
+
+    def test_a_vanished_descriptor_returns_missing_before_writing_and_never_reopens(self):
+        packet = bytes.fromhex("06090144bb00000000")
+        with mock.patch.object(m900_hid.os, "open") as open_path, \
+             mock.patch.object(m900_hid.os, "close") as close, \
+             mock.patch.object(m900_hid.os, "read",
+                               side_effect=OSError(errno.ENODEV, "device gone")), \
+             mock.patch.object(m900_hid.select, "select", return_value=([7], [], [])), \
+             mock.patch.object(m900_hid.fcntl, "ioctl") as ioctl:
+            error = m900_hid.send_packets(7, [packet])
+
+        self.assertEqual(error, "missing")
+        ioctl.assert_not_called()
+        open_path.assert_not_called()
+        close.assert_not_called()
+
 
 class ConfirmM900Test(unittest.TestCase):
-    def test_an_m900_report_confirms_its_node_without_writing(self):
+    def test_an_m900_report_returns_the_open_descriptor_without_writing(self):
         opened = []
 
         def open_node(path, flags):
@@ -138,10 +169,11 @@ class ConfirmM900Test(unittest.TestCase):
                                            select_ready=lambda fds, _w, _x, _t: (fds, [], []),
                                            clock=lambda: 0.0)
 
-        self.assertEqual(result, ("/dev/hidraw2", None))
-        self.assertEqual(opened, [("/dev/hidraw2", m900_hid.os.O_RDONLY | m900_hid.os.O_NONBLOCK)])
+        self.assertEqual(result, (7, None))
+        self.assertEqual(opened, [("/dev/hidraw2", m900_hid.os.O_RDWR | m900_hid.os.O_NONBLOCK)])
         ioctl.assert_not_called()
-        close.assert_called_once_with(7)
+        # The caller writes through this descriptor and owns closing it.
+        close.assert_not_called()
 
     def test_the_only_candidate_with_another_model_stops_early_as_other_mouse(self):
         selects = []
@@ -175,13 +207,15 @@ class ConfirmM900Test(unittest.TestCase):
             return ([7], [], []) if len(selects) == 1 else ([8], [], [])
 
         with mock.patch.object(m900_hid.os, "read", side_effect=lambda fd, _length: reports[fd]), \
-             mock.patch.object(m900_hid.os, "close"):
+             mock.patch.object(m900_hid.os, "close") as close:
             result = m900_hid.confirm_m900(["/dev/hidraw2", "/dev/hidraw4"], open_node=open_node,
                                            select_ready=select_ready, clock=lambda: 0.0)
 
-        self.assertEqual(result, ("/dev/hidraw4", None))
+        self.assertEqual(result, (8, None))
         self.assertEqual(opened, ["/dev/hidraw2", "/dev/hidraw4"])
         self.assertEqual(len(selects), 2)
+        # Only the descriptor of the node that did not confirm is closed.
+        close.assert_called_once_with(7)
 
     def test_several_candidates_with_only_other_models_wait_for_the_budget(self):
         times = iter([0.0, 0.0, 1.0, 2.0])
@@ -258,34 +292,81 @@ class ApplyTest(unittest.TestCase):
         send.assert_not_called()
         save.assert_not_called()
 
-    def test_apply_confirms_every_candidate_and_sends_only_to_the_m900_node(self):
+    def test_apply_writes_through_the_confirmed_descriptor_and_never_reopens_the_path(self):
         events = []
 
         def confirm_first(candidates):
             events.append("confirm")
-            return "/dev/hidraw4", None
+            return 7, None
 
-        def send_second(device, packets):
+        def send_second(fd, packets):
             events.append("send")
+            self.assertEqual(fd, 7)
             return None
 
         with mock.patch.object(m900_hid, "find_devices", return_value=["/dev/hidraw2", "/dev/hidraw4"]), \
              mock.patch.object(m900_hid, "confirm_m900", side_effect=confirm_first) as confirm, \
              mock.patch.object(m900_hid, "send_packets", side_effect=send_second) as send, \
-             mock.patch.object(m900_hid, "save_profile"):
+             mock.patch.object(m900_hid, "save_profile"), \
+             mock.patch.object(m900_hid.os, "open") as open_path, \
+             mock.patch.object(m900_hid.os, "close") as close:
             self.assertEqual(m900_hid.apply(['{"polling": 3}', self.PACKET]), {"ok": True})
         confirm.assert_called_once_with(["/dev/hidraw2", "/dev/hidraw4"])
-        send.assert_called_once_with("/dev/hidraw4", [bytes.fromhex(self.PACKET)])
+        send.assert_called_once_with(7, [bytes.fromhex(self.PACKET)])
         self.assertEqual(events, ["confirm", "send"])
+        open_path.assert_not_called()
+        close.assert_called_once_with(7)
+
+    def test_apply_returns_missing_and_does_not_reopen_when_the_confirmed_descriptor_fails(self):
+        packet = bytes.fromhex(self.PACKET)
+        with mock.patch.object(m900_hid, "find_devices", return_value=["/dev/hidraw2"]), \
+             mock.patch.object(m900_hid, "confirm_m900", return_value=(7, None)), \
+             mock.patch.object(m900_hid, "send_packets",
+                               side_effect=OSError(errno.ENODEV, "device gone")) as send, \
+             mock.patch.object(m900_hid, "save_profile") as save, \
+             mock.patch.object(m900_hid.os, "open") as open_path, \
+             mock.patch.object(m900_hid.os, "close") as close:
+            self.assertEqual(m900_hid.apply(['{"polling": 3}', self.PACKET]),
+                             {"ok": False, "error": "missing"})
+        send.assert_called_once_with(7, [packet])
+        open_path.assert_not_called()
+        close.assert_called_once_with(7)
+        save.assert_not_called()
+
+    def test_apply_uses_only_the_confirmed_descriptor_until_the_device_vanishes(self):
+        report = "033d400125"
+        ack = "033d500006"
+        selected = [([7], [], []), ([], [], []), ([7], [], []),
+                    ([7], [], []), ([], [], []), ([7], [], [])]
+        with mock.patch.object(m900_hid, "find_devices", return_value=["/dev/hidraw2"]), \
+             mock.patch.object(m900_hid.os, "open", side_effect=[7, 8]) as open_path, \
+             mock.patch.object(m900_hid.os, "read",
+                               side_effect=[bytes.fromhex(report)] + [bytes.fromhex(ack)] * 3) as read, \
+             mock.patch.object(m900_hid.select, "select", side_effect=selected), \
+             mock.patch.object(m900_hid.fcntl, "ioctl",
+                               side_effect=[None, OSError(errno.ENODEV, "device gone")]) as ioctl, \
+             mock.patch.object(m900_hid.os, "close") as close, \
+             mock.patch.object(m900_hid, "save_profile") as save:
+            self.assertEqual(m900_hid.apply(['{"polling": 3}', self.PACKET, self.PACKET]),
+                             {"ok": False, "error": "missing"})
+
+        open_path.assert_called_once_with("/dev/hidraw2",
+                                          m900_hid.os.O_RDWR | m900_hid.os.O_NONBLOCK)
+        self.assertEqual([call.args[0] for call in ioctl.call_args_list], [7, 7])
+        self.assertEqual({call.args[0] for call in read.call_args_list}, {7})
+        close.assert_called_once_with(7)
+        save.assert_not_called()
 
     def test_apply_writes_nothing_when_no_m900_report_arrives(self):
         with mock.patch.object(m900_hid, "find_devices", return_value=["/dev/hidraw2"]), \
              mock.patch.object(m900_hid, "confirm_m900", return_value=(None, "timeout")), \
              mock.patch.object(m900_hid, "send_packets") as send, \
-             mock.patch.object(m900_hid, "save_profile") as save:
+             mock.patch.object(m900_hid, "save_profile") as save, \
+             mock.patch.object(m900_hid.os, "close") as close:
             self.assertEqual(m900_hid.apply(['{"polling": 3}', self.PACKET]), {"ok": False, "error": "timeout"})
         send.assert_not_called()
         save.assert_not_called()
+        close.assert_not_called()
 
 
 class WatchTest(unittest.TestCase):
@@ -345,6 +426,66 @@ class WatchTest(unittest.TestCase):
     def test_watch_m900_reports_refresh_the_silence_timer(self):
         messages = self.watch_report_then_silence("033d400146")
         self.assertNotIn({"ok": False, "error": "asleep"}, messages)
+
+    def test_watch_keeps_the_descriptor_bound_to_a_path_when_a_new_candidate_appears(self):
+        fds_by_path = {"/dev/hidraw2": 7, "/dev/hidraw4": 8}
+        opened = []
+        selects = []
+
+        def open_inputs(devices, open_node=None):
+            opened.append(list(devices))
+            return {fds_by_path[path]: path for path in devices}
+
+        def select_then_stop(fds_ready, _w, _x, _timeout):
+            selects.append(list(fds_ready))
+            if len(selects) == 1:
+                return [7], [], []
+            raise KeyboardInterrupt
+
+        with mock.patch.object(m900_hid, "find_devices",
+                               side_effect=[["/dev/hidraw2"], ["/dev/hidraw2", "/dev/hidraw4"]]), \
+             mock.patch.object(m900_hid, "_open_inputs", side_effect=open_inputs), \
+             mock.patch.object(m900_hid, "emit"), \
+             mock.patch.object(m900_hid.select, "select", side_effect=select_then_stop), \
+             mock.patch.object(m900_hid.os, "read", return_value=bytes.fromhex("033d400125")), \
+             mock.patch.object(m900_hid.os, "close") as close:
+            with self.assertRaises(KeyboardInterrupt):
+                m900_hid.watch()
+
+        # hidraw2 was already open on descriptor 7, so only the new path is opened.
+        self.assertEqual(opened, [["/dev/hidraw2"], ["/dev/hidraw4"]])
+        closed = [call.args[0] for call in close.call_args_list]
+        self.assertEqual(sorted(closed), [7, 8])
+
+    def test_watch_drops_a_vanished_descriptor_without_reopening_the_others(self):
+        fds_by_path = {"/dev/hidraw2": 7, "/dev/hidraw4": 8}
+        opened = []
+        selects = []
+
+        def open_inputs(devices, open_node=None):
+            opened.append(list(devices))
+            return {fds_by_path[path]: path for path in devices}
+
+        def select_then_stop(fds_ready, _w, _x, _timeout):
+            selects.append(list(fds_ready))
+            if len(selects) == 1:
+                return [8], [], []
+            raise KeyboardInterrupt
+
+        with mock.patch.object(m900_hid, "find_devices",
+                               side_effect=[["/dev/hidraw2", "/dev/hidraw4"], ["/dev/hidraw2"]]), \
+             mock.patch.object(m900_hid, "_open_inputs", side_effect=open_inputs), \
+             mock.patch.object(m900_hid, "emit"), \
+             mock.patch.object(m900_hid.select, "select", side_effect=select_then_stop), \
+             mock.patch.object(m900_hid.os, "read", return_value=b""), \
+             mock.patch.object(m900_hid.os, "close") as close:
+            with self.assertRaises(KeyboardInterrupt):
+                m900_hid.watch()
+
+        # Descriptor 8 failed; descriptor 7 stayed bound and was not reopened.
+        self.assertEqual(opened, [["/dev/hidraw2", "/dev/hidraw4"]])
+        closed = [call.args[0] for call in close.call_args_list]
+        self.assertEqual(sorted(closed), [7, 8])
 
 
 if __name__ == "__main__":
