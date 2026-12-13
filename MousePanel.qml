@@ -1,5 +1,5 @@
+pragma ComponentBehavior: Bound
 import QtQuick
-import Quickshell
 import Quickshell.Io
 import qs.Commons
 import qs.Commons as Commons
@@ -43,7 +43,7 @@ Panel {
 
   function stageOptions() {
     var options = []
-    for (var i = 0; i < root.p.stages; i++) options.push({ value: String(i), label: Model.dpiLabel(root.p.dpi[i]) })
+    for (let i = 0; i < root.p.stages; i++) options.push({ value: String(i), label: Model.dpiLabel(root.p.dpi[i]) })
     return options
   }
 
@@ -182,13 +182,14 @@ Panel {
               Repeater {
                 model: root.stageOptions()
                 delegate: Button {
+                  id: stageButton
                   required property var modelData
-                  text: modelData.label
-                  selected: modelData.value === String(root.p.stage)
+                  text: stageButton.modelData.label
+                  selected: stageButton.modelData.value === String(root.p.stage)
                   bordered: true
                   foreground: root.fg
                   fontFamily: root.fontFamily
-                  onClicked: m900.set("stage", Number(modelData.value))
+                  onClicked: m900.set("stage", Number(stageButton.modelData.value))
                 }
               }
             }
@@ -239,8 +240,9 @@ Panel {
               Repeater {
                 model: Model.COLOR_PRESETS
                 delegate: Rectangle {
+                  id: swatchCell
                   required property var modelData
-                  readonly property bool selected: Model.colorHex(modelData) === Model.colorHex(root.p.light.color)
+                  readonly property bool selected: Model.colorHex(swatchCell.modelData) === Model.colorHex(root.p.light.color)
                   width: Style.space(26)
                   height: width
                   radius: width / 2
@@ -250,7 +252,7 @@ Panel {
                   MouseArea {
                     anchors.fill: parent
                     cursorShape: Qt.PointingHandCursor
-                    onClicked: function() { m900.set("light.color", parent.modelData) }
+                    onClicked: function() { m900.set("light.color", swatchCell.modelData) }
                   }
                 }
               }
@@ -321,6 +323,7 @@ Panel {
             Repeater {
               model: Model.PHYSICAL_BUTTONS
               delegate: Item {
+                id: buttonRow
                 required property var modelData
                 width: parent ? parent.width : 0
                 implicitHeight: buttonMenu.implicitHeight
@@ -329,7 +332,7 @@ Panel {
                   anchors.left: parent.left
                   anchors.verticalCenter: parent.verticalCenter
                   width: parent.width * 0.4
-                  text: modelData.label
+                  text: buttonRow.modelData.label
                   color: root.fg
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.caption
@@ -342,10 +345,10 @@ Panel {
                   width: parent.width * 0.6
                   showLabel: false
                   options: Model.BUTTON_OPTIONS
-                  value: Model.buttonOption(root.p.buttons[modelData.slot])
+                  value: Model.buttonOption(root.p.buttons[buttonRow.modelData.slot])
                   foreground: root.fg
                   fontFamily: root.fontFamily
-                  onChanged: function(v) { m900.setButton(modelData.slot, v) }
+                  onChanged: function(v) { m900.setButton(buttonRow.modelData.slot, v) }
                 }
               }
             }
@@ -407,6 +410,7 @@ Panel {
 
   // A titled block, laid out like the sections of omarchy.monitor.
   component Section: Column {
+    id: section
     property string title: ""
     property string note: ""
     default property alias rows: body.data
@@ -417,11 +421,11 @@ Panel {
     opacity: enabled ? 1 : 0.45
 
     PanelSeparator { width: parent.width; foreground: root.fg }
-    PanelSectionHeader { text: parent.title; foreground: root.fg; fontFamily: root.fontFamily }
+    PanelSectionHeader { text: section.title; foreground: root.fg; fontFamily: root.fontFamily }
     Text {
       width: parent.width
-      visible: parent.note !== ""
-      text: parent.note
+      visible: section.note !== ""
+      text: section.note
       color: root.dim
       font.family: root.fontFamily
       font.pixelSize: Style.font.caption
